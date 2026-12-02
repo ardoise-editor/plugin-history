@@ -32,18 +32,52 @@ const DAYS: [u32; 7] = [0, 1, 5, 14, 30, 90, 365];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Settings {
     /// Working days kept (0: nothing is kept).
+    #[serde(default = "five")]
     days: u32,
+    /// What the history may take on the disk, in megabytes.
+    #[serde(default = "mb")]
+    max_mb: u32,
+    /// Folders nothing is kept of: names or paths, separated by commas.
+    #[serde(default)]
+    excluded: String,
+}
+
+fn five() -> u32 {
+    5
+}
+
+fn mb() -> u32 {
+    512
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { days: 5 }
+        Settings {
+            days: 5,
+            max_mb: 512,
+            excluded: String::new(),
+        }
+    }
+}
+
+/// The sizes offered, in megabytes.
+const SIZES: [u32; 6] = [64, 128, 256, 512, 1024, 2048];
+
+fn size_label(mb: u32) -> String {
+    if mb >= 1024 && mb.is_multiple_of(1024) {
+        format!("{} GB", mb / 1024)
+    } else {
+        format!("{mb} MB")
     }
 }
 
 struct History {
     /// What the settings panel shows: the days waiting to be kept.
     draft_days: u32,
+    draft_max_mb: u32,
+    draft_excluded: String,
+    /// What is kept: the size, and the folders left out.
+    kept: Settings,
     /// The editor keeps the changes of the settings waiting for Apply.
     waits: bool,
     store: Store,
@@ -93,6 +127,9 @@ impl History {
     fn new() -> Self {
         History {
             draft_days: 5,
+            draft_max_mb: 512,
+            draft_excluded: String::new(),
+            kept: Settings::default(),
             waits: false,
             store: Store::at(PathBuf::new()),
             data_dir: PathBuf::new(),
@@ -116,6 +153,8 @@ impl History {
     fn settings(&self) -> Settings {
         Settings {
             days: self.days.load(Ordering::Relaxed),
+            max_mb: self.kept.max_mb,
+            excluded: self.kept.excluded.clone(),
         }
     }
 
@@ -416,20 +455,51 @@ impl History {
             ])
             .spacing(8.0),
             select("days", options, Some(days_label(self.draft_days, f))),
+            row([
+                text(t(f, "max_size")).style(TextStyle::Bold),
+                help(t(f, "max_size"), t(f, "max_size_help")),
+            ])
+            .spacing(8.0),
+            select(
+                "max_mb",
+                SIZES.iter().map(|m| size_label(*m)).collect::<Vec<_>>(),
+                Some(size_label(self.draft_max_mb)),
+            ),
+            row([
+                text(t(f, "excluded")).style(TextStyle::Bold),
+                help(t(f, "excluded"), t(f, "excluded_help")),
+            ])
+            .spacing(8.0),
+            input(
+                "excluded",
+                self.draft_excluded.clone(),
+                "node_modules, target",
+            ),
         ])
         .spacing(8.0)
     }
 
-    /// How many settings are changed and not kept (there is one).
+    /// How many settings are changed and not kept.
     fn pending(&self) -> usize {
         usize::from(self.draft_days != self.days.load(Ordering::Relaxed))
+            + usize::from(self.draft_max_mb != self.kept.max_mb)
+            + usize::from(self.draft_excluded.trim() != self.kept.excluded.trim())
     }
 
     /// The history follows the draft, which is kept in the data folder.
-    fn keep(&self, host: &Host) {
+    fn keep(&mut self, host: &Host) {
         self.days.store(self.draft_days, Ordering::Relaxed);
+        self.kept.max_mb = self.draft_max_mb;
+        self.kept.excluded = self.draft_excluded.trim().to_string();
+        store::set_max_bytes(u64::from(self.kept.max_mb) * 1024 * 1024);
+        store::set_excluded(&self.kept.excluded);
         if self.save_settings().is_err() {
             host.error(t(self.french, "not_saved"));
+        }
+        // A smaller size takes effect now.
+        let (store, days) = (self.store.clone(), self.draft_days);
+        if days > 0 {
+            std::thread::spawn(move || store.prune(days, store::max_bytes()));
         }
     }
 
@@ -460,6 +530,11 @@ impl Plugin for History {
             .unwrap_or_default();
         self.days.store(settings.days, Ordering::Relaxed);
         self.draft_days = settings.days;
+        self.draft_max_mb = settings.max_mb;
+        self.draft_excluded = settings.excluded.clone();
+        store::set_max_bytes(u64::from(settings.max_mb) * 1024 * 1024);
+        store::set_excluded(&settings.excluded);
+        self.kept = settings;
         // Each commit made in the workspace puts a label, at its time.
         let mut watch = commits::Watch::new(&params.workspace);
         let (store, days, french) = (self.store.clone(), self.days.clone(), self.french);
@@ -478,7 +553,7 @@ impl Plugin for History {
         std::thread::spawn(move || {
             let kept = days.load(Ordering::Relaxed);
             if kept > 0 {
-                store.prune(kept, store::MAX_BYTES);
+                store.prune(kept, store::max_bytes());
             }
             loop {
                 std::thread::sleep(TICK);
@@ -542,16 +617,33 @@ impl Plugin for History {
 
     fn ui_event(&mut self, host: &Host, event: &UiEvent) {
         if event.panel == SETTINGS {
-            if event.action == "days" {
-                let picked = event.text().unwrap_or_default();
-                if let Some(days) = DAYS.iter().find(|d| days_label(**d, self.french) == picked) {
-                    self.draft_days = *days;
-                    if self.waits {
-                        host.settings_pending(SETTINGS, self.pending());
-                    } else {
-                        self.keep(host);
-                    }
+            let picked = event.text().unwrap_or_default().to_string();
+            let changed = match event.action.as_str() {
+                "days" => DAYS
+                    .iter()
+                    .find(|d| days_label(**d, self.french) == picked)
+                    .map(|days| self.draft_days = *days)
+                    .is_some(),
+                "max_mb" => SIZES
+                    .iter()
+                    .find(|m| size_label(**m) == picked)
+                    .map(|mb| self.draft_max_mb = *mb)
+                    .is_some(),
+                "excluded" => {
+                    self.draft_excluded = picked;
+                    true
                 }
+                _ => false,
+            };
+            if changed {
+                if self.waits {
+                    host.settings_pending(SETTINGS, self.pending());
+                } else {
+                    self.keep(host);
+                }
+            }
+            // A field is not drawn again at each key typed.
+            if event.action != "excluded" {
                 host.render(SETTINGS, self.settings_view());
             }
             return;
@@ -637,6 +729,8 @@ impl Plugin for History {
     fn settings_cancel(&mut self, host: &Host, panel: &str) {
         if panel == SETTINGS {
             self.draft_days = self.days.load(Ordering::Relaxed);
+            self.draft_max_mb = self.kept.max_mb;
+            self.draft_excluded = self.kept.excluded.clone();
             host.settings_pending(SETTINGS, 0);
             host.render(SETTINGS, self.settings_view());
         }
@@ -644,7 +738,10 @@ impl Plugin for History {
 
     fn settings_reset(&mut self, host: &Host, panel: &str) {
         if panel == SETTINGS {
-            self.draft_days = Settings::default().days;
+            let defaults = Settings::default();
+            self.draft_days = defaults.days;
+            self.draft_max_mb = defaults.max_mb;
+            self.draft_excluded = defaults.excluded;
             host.settings_pending(SETTINGS, self.pending());
             host.render(SETTINGS, self.settings_view());
         }
@@ -717,5 +814,19 @@ mod tests {
         .unwrap();
         assert_eq!(read.days, 30);
         assert_eq!(days_label(30, true), "30 jours de travail");
+    }
+
+    #[test]
+    fn the_size_and_the_folders_left_out_wait_then_are_kept() {
+        let (mut h, dir) = history();
+        h.data_dir = dir.path().to_path_buf();
+        h.draft_max_mb = 64;
+        h.draft_excluded = " cache_y ".into();
+        assert_eq!(h.pending(), 2);
+        let page = serde_json::to_string(&h.settings_view()).unwrap();
+        assert!(page.contains("64 MB") && page.contains("cache_y"));
+        assert_eq!(size_label(2048), "2 GB");
+        let old: Settings = serde_json::from_str(r#"{"days":30}"#).unwrap();
+        assert_eq!((old.max_mb, old.excluded.as_str()), (512, ""));
     }
 }

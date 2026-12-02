@@ -15,6 +15,47 @@ use sha2::{Digest, Sha256};
 const MAX_TEXT: usize = 5 * 1024 * 1024;
 /// How much the history takes on the disk at most.
 pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// How much the history may take (the settings), in bytes.
+static MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(MAX_BYTES);
+
+pub fn set_max_bytes(bytes: u64) {
+    MAX.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn max_bytes() -> u64 {
+    MAX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The folders left out (the settings): names, or paths.
+static EXCLUDED: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// `names`: folders separated by commas.
+pub fn set_excluded(names: &str) {
+    if let Ok(mut list) = EXCLUDED.write() {
+        *list = names
+            .split(',')
+            .map(|n| n.trim().trim_end_matches('/').to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+    }
+}
+
+/// Whether nothing is kept of this file: a folder of its path is left out,
+/// by its name or as the start of its path.
+pub fn is_excluded(path: &Path) -> bool {
+    let list = EXCLUDED.read().map(|l| l.clone()).unwrap_or_default();
+    list.iter().any(|entry| {
+        if entry.contains('/') || entry.contains('\\') {
+            path.starts_with(entry)
+        } else {
+            path.parent().is_some_and(|dir| {
+                dir.components()
+                    .any(|c| c.as_os_str().to_string_lossy() == entry.as_str())
+            })
+        }
+    })
+}
 /// Labels kept at most.
 const MAX_LABELS: usize = 500;
 const DAY: i64 = 24 * 60 * 60;
@@ -126,7 +167,7 @@ impl Store {
 
     /// Keeps a text of a file, unless it is what was kept last.
     pub fn record(&self, path: &Path, text: &str, time: i64) -> Option<()> {
-        if text.len() > MAX_TEXT || text.as_bytes().contains(&0) {
+        if text.len() > MAX_TEXT || text.as_bytes().contains(&0) || is_excluded(path) {
             return None;
         }
         let blob = hash(text.as_bytes());
@@ -564,5 +605,27 @@ mod tests {
         let text = patch("src/a.rs", "a\n", "b\n");
         assert!(text.contains("--- a/src/a.rs"));
         assert!(text.contains("-a\n+b\n"));
+    }
+}
+
+#[cfg(test)]
+mod excluded_tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_is_left_out_by_its_name_or_its_path_and_nothing_of_it_is_kept() {
+        set_excluded(" vendor_x , /srv/secret/ ,");
+        assert!(is_excluded(Path::new("/p/vendor_x/lib/a.js")));
+        assert!(is_excluded(Path::new("/srv/secret/a.txt")));
+        assert!(!is_excluded(Path::new("/p/src/vendor_x_not.js")));
+        assert!(!is_excluded(Path::new("/p/src/a.js")));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("h"));
+        assert!(store
+            .record(Path::new("/p/vendor_x/lib/a.js"), "x", 1)
+            .is_none());
+        assert!(store.record(Path::new("/p/src/a.js"), "x", 1).is_some());
+        set_excluded("");
+        assert!(!is_excluded(Path::new("/p/vendor_x/lib/a.js")));
     }
 }
