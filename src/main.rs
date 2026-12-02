@@ -42,6 +42,10 @@ impl Default for Settings {
 }
 
 struct History {
+    /// What the settings panel shows: the days waiting to be kept.
+    draft_days: u32,
+    /// The editor keeps the changes of the settings waiting for Apply.
+    waits: bool,
     store: Store,
     data_dir: PathBuf,
     /// Shared with the thread that keeps the text being typed.
@@ -88,6 +92,8 @@ fn name_of(path: &Path) -> String {
 impl History {
     fn new() -> Self {
         History {
+            draft_days: 5,
+            waits: false,
             store: Store::at(PathBuf::new()),
             data_dir: PathBuf::new(),
             days: Arc::new(AtomicU32::new(5)),
@@ -403,15 +409,28 @@ impl History {
     fn settings_view(&self) -> Node {
         let f = self.french;
         let options: Vec<String> = DAYS.iter().map(|d| days_label(*d, f)).collect();
-        column([
-            text(t(f, "days")),
-            select(
-                "days",
-                options,
-                Some(days_label(self.days.load(Ordering::Relaxed), f)),
-            ),
+        card([
+            row([
+                text(t(f, "days")).style(TextStyle::Bold),
+                help(t(f, "days"), t(f, "days_help")),
+            ])
+            .spacing(8.0),
+            select("days", options, Some(days_label(self.draft_days, f))),
         ])
         .spacing(8.0)
+    }
+
+    /// How many settings are changed and not kept (there is one).
+    fn pending(&self) -> usize {
+        usize::from(self.draft_days != self.days.load(Ordering::Relaxed))
+    }
+
+    /// The history follows the draft, which is kept in the data folder.
+    fn keep(&self, host: &Host) {
+        self.days.store(self.draft_days, Ordering::Relaxed);
+        if self.save_settings().is_err() {
+            host.error(t(self.french, "not_saved"));
+        }
     }
 
     fn render(&self, host: &Host) {
@@ -440,6 +459,7 @@ impl Plugin for History {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         self.days.store(settings.days, Ordering::Relaxed);
+        self.draft_days = settings.days;
         // Each commit made in the workspace puts a label, at its time.
         let mut watch = commits::Watch::new(&params.workspace);
         let (store, days, french) = (self.store.clone(), self.days.clone(), self.french);
@@ -525,9 +545,11 @@ impl Plugin for History {
             if event.action == "days" {
                 let picked = event.text().unwrap_or_default();
                 if let Some(days) = DAYS.iter().find(|d| days_label(**d, self.french) == picked) {
-                    self.days.store(*days, Ordering::Relaxed);
-                    if self.save_settings().is_err() {
-                        host.error(t(self.french, "not_saved"));
+                    self.draft_days = *days;
+                    if self.waits {
+                        host.settings_pending(SETTINGS, self.pending());
+                    } else {
+                        self.keep(host);
                     }
                 }
                 host.render(SETTINGS, self.settings_view());
@@ -595,6 +617,36 @@ impl Plugin for History {
         self.active = path.map(Path::to_path_buf);
         if let Some(path) = path {
             self.record_disk(path);
+        }
+    }
+
+    fn settings_mode(&mut self, host: &Host, draft: bool) {
+        self.waits = draft;
+        if draft {
+            host.settings_pending(SETTINGS, self.pending());
+        }
+    }
+
+    fn settings_apply(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.keep(host);
+            host.settings_pending(SETTINGS, 0);
+        }
+    }
+
+    fn settings_cancel(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.draft_days = self.days.load(Ordering::Relaxed);
+            host.settings_pending(SETTINGS, 0);
+            host.render(SETTINGS, self.settings_view());
+        }
+    }
+
+    fn settings_reset(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.draft_days = Settings::default().days;
+            host.settings_pending(SETTINGS, self.pending());
+            host.render(SETTINGS, self.settings_view());
         }
     }
 

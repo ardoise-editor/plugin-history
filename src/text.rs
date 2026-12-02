@@ -34,6 +34,10 @@ pub fn t(french: bool, key: &str) -> &'static str {
             "Cette révision n'est plus gardée",
         ),
         "days" => ("Keep the history for", "Garder l'historique pendant"),
+        "days_help" => (
+            "How long the editor keeps the earlier states of your files, in working days. Off keeps nothing.",
+            "Combien de temps l'éditeur garde les états précédents de vos fichiers, en jours de travail. Désactivé ne garde rien.",
+        ),
         "not_saved" => (
             "The settings could not be saved",
             "Les réglages n'ont pas pu être enregistrés",
@@ -72,6 +76,7 @@ mod tests {
             "same",
             "gone",
             "days",
+            "days_help",
             "not_saved",
         ] {
             assert!(
