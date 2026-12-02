@@ -34,6 +34,20 @@ pub fn t(french: bool, key: &str) -> &'static str {
             "Cette révision n'est plus gardée",
         ),
         "days" => ("Keep the history for", "Garder l'historique pendant"),
+        "days_help" => (
+            "How long the editor keeps the earlier states of your files, in working days. Off keeps nothing.",
+            "Combien de temps l'éditeur garde les états précédents de vos fichiers, en jours de travail. Désactivé ne garde rien.",
+        ),
+        "max_size" => ("Maximum size", "Taille maximale"),
+        "max_size_help" => (
+            "How much room the history takes on the disk. Over it, the oldest revisions go first.",
+            "La place que l'historique prend sur le disque. Au-delà, les plus anciennes révisions partent d'abord.",
+        ),
+        "excluded" => ("Folders left out", "Dossiers exclus"),
+        "excluded_help" => (
+            "Names of folders, separated by commas (node_modules, target), or paths: nothing in them is kept.",
+            "Noms de dossiers séparés par des virgules (node_modules, target), ou chemins : rien de ce qu'ils contiennent n'est gardé.",
+        ),
         "not_saved" => (
             "The settings could not be saved",
             "Les réglages n'ont pas pu être enregistrés",
@@ -72,6 +86,11 @@ mod tests {
             "same",
             "gone",
             "days",
+            "days_help",
+            "max_size",
+            "max_size_help",
+            "excluded",
+            "excluded_help",
             "not_saved",
         ] {
             assert!(
