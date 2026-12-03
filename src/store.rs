@@ -392,65 +392,66 @@ impl Store {
 
 // ─── What differs ───────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineKind {
-    Same,
-    /// In the revision, not in the file now.
-    Old,
-    /// In the file now, not in the revision.
-    New,
-}
-
-/// A group of changes between a revision and the file now.
+/// A block of changes between a revision and the file now: lines that
+/// follow one another and differ, as the editor's diff numbers them (its
+/// arrows send the index of one).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Chunk {
+pub struct Block {
     /// Lines of each text it covers.
     pub old: std::ops::Range<usize>,
     pub new: std::ops::Range<usize>,
-    pub lines: Vec<(LineKind, String)>,
 }
 
 fn split_lines(text: &str) -> Vec<&str> {
     text.split_inclusive('\n').collect()
 }
 
-/// The changes from `old` to `new`, with a few lines around.
-pub fn chunks(old: &str, new: &str) -> Vec<Chunk> {
+/// The blocks of changes from `old` to `new`, in order.
+pub fn blocks(old: &str, new: &str) -> Vec<Block> {
     use similar::{ChangeTag, TextDiff};
     let diff = TextDiff::from_lines(old, new);
-    diff.grouped_ops(3)
-        .iter()
-        .filter_map(|group| {
-            let (first, last) = (group.first()?, group.last()?);
-            let lines = group
-                .iter()
-                .flat_map(|op| diff.iter_changes(op))
-                .map(|change| {
-                    let kind = match change.tag() {
-                        ChangeTag::Equal => LineKind::Same,
-                        ChangeTag::Delete => LineKind::Old,
-                        ChangeTag::Insert => LineKind::New,
-                    };
-                    (kind, change.value().trim_end_matches('\n').to_string())
-                })
-                .collect();
-            Some(Chunk {
-                old: first.old_range().start..last.old_range().end,
-                new: first.new_range().start..last.new_range().end,
-                lines,
-            })
-        })
-        .collect()
+    let (mut at_old, mut at_new) = (0usize, 0usize);
+    let mut out = Vec::new();
+    let mut open: Option<Block> = None;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Equal => {
+                out.extend(open.take());
+                at_old += 1;
+                at_new += 1;
+            }
+            tag => {
+                let block = open.get_or_insert(Block {
+                    old: at_old..at_old,
+                    new: at_new..at_new,
+                });
+                if tag == ChangeTag::Delete {
+                    at_old += 1;
+                    block.old.end = at_old;
+                } else {
+                    at_new += 1;
+                    block.new.end = at_new;
+                }
+            }
+        }
+    }
+    out.extend(open);
+    out
 }
 
-/// `new` with one chunk put back as `old` has it.
-pub fn revert_chunk(old: &str, new: &str, chunk: &Chunk) -> String {
+/// `new` with one block put back as `old` has it.
+pub fn revert_block(old: &str, new: &str, block: &Block) -> String {
     let (old_lines, new_lines) = (split_lines(old), split_lines(new));
     let mut out = String::with_capacity(new.len());
-    out.extend(new_lines[..chunk.new.start].iter().copied());
-    out.extend(old_lines[chunk.old.clone()].iter().copied());
-    out.extend(new_lines[chunk.new.end..].iter().copied());
+    out.extend(new_lines[..block.new.start].iter().copied());
+    out.extend(old_lines[block.old.clone()].iter().copied());
+    out.extend(new_lines[block.new.end..].iter().copied());
     out
+}
+
+/// The diff from `old` to `new`, as the editor's diff reads it.
+pub fn diff_for_view(name: &str, old: &str, new: &str) -> String {
+    format!("diff --git a/{name} b/{name}\n{}", patch(name, old, new))
 }
 
 /// The way from `old` to `new`, as a patch of `name`.
@@ -586,16 +587,39 @@ mod tests {
     }
 
     #[test]
+    fn blocks_are_the_runs_of_changed_lines_and_each_goes_back_alone() {
+        let old = "a\nb\nc\nd\ne\n";
+        // A line replaced, one added near it, one removed further down.
+        let new = "a\nB\nnew\nc\nd\n";
+        let found = blocks(old, new);
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[0].old.clone(), found[0].new.clone()), (1..2, 1..3));
+        assert_eq!((found[1].old.clone(), found[1].new.clone()), (4..5, 5..5));
+        assert_eq!(revert_block(old, new, &found[0]), "a\nb\nc\nd\n");
+        assert_eq!(revert_block(old, new, &found[1]), "a\nB\nnew\nc\nd\ne\n");
+        // Only added, only removed.
+        assert_eq!(blocks("", "x\n")[0].new, 0..1);
+        assert_eq!(blocks("x\n", "")[0].old, 0..1);
+        assert!(blocks("same\n", "same\n").is_empty());
+    }
+
+    #[test]
+    fn the_diff_for_the_view_starts_as_git_writes_it() {
+        let text = diff_for_view("a.txt", "a\n", "b\n");
+        assert!(text.starts_with("diff --git a/a.txt b/a.txt\n--- a/a.txt"));
+    }
+
+    #[test]
     fn one_change_is_put_back_and_the_others_stay() {
         let lines: Vec<String> = (0..30).map(|i| format!("line {i}\n")).collect();
         let old = lines.concat();
         let new = old
             .replace("line 2\n", "two\n")
             .replace("line 25\n", "twenty-five\n");
-        let found = chunks(&old, &new);
+        let found = blocks(&old, &new);
         assert_eq!(found.len(), 2);
-        assert!(found[0].lines.contains(&(LineKind::New, "two".to_string())));
-        let back = revert_chunk(&old, &new, &found[1]);
+        assert_eq!((found[0].old.clone(), found[0].new.clone()), (2..3, 2..3));
+        let back = revert_block(&old, &new, &found[1]);
         assert!(back.contains("line 25\n"));
         assert!(back.contains("two\n"), "the first change stays");
     }
