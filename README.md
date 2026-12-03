@@ -9,7 +9,8 @@ to be deleted, and every minute while it is typed in.
 editor, of a file and of a folder) opens its panel: the revisions of the file
 or folder, latest first, with the labels. Pick one: what changed since shows
 beside the list, side by side, with an arrow to put each change back (Ardoise
-2.19). A revision can also be put back whole, or saved as a patch. **Put label**
+2.19), with the colors of the language and the problems the linters find in
+the file as it is now (Ardoise 2.20). A revision can also be put back whole, or saved as a patch. **Put label**
 marks a moment: going back to a label puts back every file of the folder.
 
 Its settings (Preferences › Plugins) say how many working days are kept,
