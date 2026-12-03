@@ -100,6 +100,9 @@ struct History {
     /// editor draws it), and its blocks, in the same order as its arrows.
     diff: String,
     blocks: Vec<store::Block>,
+    /// The file the right side of the diff is when it is as on the disk
+    /// (not changed in the editor): the editor shows its problems there.
+    diff_file: Option<PathBuf>,
     query: String,
     label: String,
 }
@@ -147,6 +150,7 @@ impl History {
             selected: None,
             diff: String::new(),
             blocks: Vec::new(),
+            diff_file: None,
             query: String::new(),
             label: String::new(),
         }
@@ -257,9 +261,13 @@ impl History {
     /// the panel shows, revision on the left, the file now on the right.
     fn select(&mut self, host: &Host, index: Option<usize>) {
         self.selected = index.filter(|i| *i < self.rows.len());
+        let mut on_disk = None;
         let found = match self.selected_row() {
             Some(Row::Revision { path, blob, .. }) => self.store.text(blob).map(|old| {
                 let now = self.current_text(host, path);
+                if std::fs::read_to_string(path).is_ok_and(|disk| disk == now) {
+                    on_disk = Some(path.clone());
+                }
                 (
                     store::diff_for_view(&name_of(path), &old, &now),
                     store::blocks(&old, &now),
@@ -268,6 +276,7 @@ impl History {
             _ => None,
         };
         (self.diff, self.blocks) = found.unwrap_or_default();
+        self.diff_file = on_disk;
     }
 
     /// Puts one block back as the revision had it (an arrow of the diff).
@@ -419,7 +428,11 @@ impl History {
         } else if self.blocks.is_empty() {
             text(t(f, "same")).style(TextStyle::Muted)
         } else {
-            diff("diff", self.diff.clone()).on_rollback("rollback")
+            let shown = diff("diff", self.diff.clone()).on_rollback("rollback");
+            match &self.diff_file {
+                Some(file) => shown.diff_file(file.clone()),
+                None => shown,
+            }
         };
         body.push(row([column([scroll(list_node)]).width(LIST_WIDTH), right]).spacing(12.0));
         column(body).spacing(8.0)
@@ -830,6 +843,10 @@ mod tests {
         let page = serde_json::to_string(&h.view()).unwrap();
         assert!(page.contains("\"type\":\"diff\"") && page.contains("\"rollback\":\"rollback\""));
         assert!(h.diff.starts_with("diff --git a/a.txt b/a.txt"));
+        // Its right side is the file on the disk: the editor shows its
+        // problems there.
+        let file_json = serde_json::to_string(&file).unwrap();
+        assert!(page.contains(&format!("\"file\":{file_json}")));
         // The first arrow: the line changed comes back, the one added stays.
         h.revert_change(&host, 0);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\nc\nd\n");
