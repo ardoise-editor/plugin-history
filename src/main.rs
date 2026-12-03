@@ -27,6 +27,9 @@ const TICK: Duration = Duration::from_secs(60);
 /// How often the logs of the repositories are looked at for new commits.
 const COMMIT_TICK: Duration = Duration::from_secs(3);
 /// The choices of how long the history goes back, in working days.
+/// The width of the list of the revisions, at the left of the diff.
+const LIST_WIDTH: f32 = 280.0;
+
 const DAYS: [u32; 7] = [0, 1, 5, 14, 30, 90, 365];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,8 +96,10 @@ struct History {
     /// The rows a search kept (none: all).
     found: Option<Vec<usize>>,
     selected: Option<usize>,
-    /// The changes between the revision picked and the file now.
-    changes: Vec<store::Chunk>,
+    /// The diff between the revision picked and the file now (as the
+    /// editor draws it), and its blocks, in the same order as its arrows.
+    diff: String,
+    blocks: Vec<store::Block>,
     query: String,
     label: String,
 }
@@ -140,7 +145,8 @@ impl History {
             rows: Vec::new(),
             found: None,
             selected: None,
-            changes: Vec::new(),
+            diff: String::new(),
+            blocks: Vec::new(),
             query: String::new(),
             label: String::new(),
         }
@@ -181,7 +187,8 @@ impl History {
         self.scope = Some(scope);
         self.found = None;
         self.selected = None;
-        self.changes.clear();
+        self.diff.clear();
+        self.blocks.clear();
         self.query.clear();
     }
 
@@ -246,23 +253,28 @@ impl History {
         self.rows.get(self.selected?)
     }
 
-    /// Picks a row, and finds what changed since for a revision.
+    /// Picks a row, and finds what changed since for a revision: the diff
+    /// the panel shows, revision on the left, the file now on the right.
     fn select(&mut self, host: &Host, index: Option<usize>) {
         self.selected = index.filter(|i| *i < self.rows.len());
-        self.changes = match self.selected_row() {
-            Some(Row::Revision { path, blob, .. }) => match self.store.text(blob) {
-                Some(old) => store::chunks(&old, &self.current_text(host, path)),
-                None => Vec::new(),
-            },
-            _ => Vec::new(),
+        let found = match self.selected_row() {
+            Some(Row::Revision { path, blob, .. }) => self.store.text(blob).map(|old| {
+                let now = self.current_text(host, path);
+                (
+                    store::diff_for_view(&name_of(path), &old, &now),
+                    store::blocks(&old, &now),
+                )
+            }),
+            _ => None,
         };
+        (self.diff, self.blocks) = found.unwrap_or_default();
     }
 
-    /// Puts one change back as the revision had it.
+    /// Puts one block back as the revision had it (an arrow of the diff).
     fn revert_change(&mut self, host: &Host, index: usize) {
-        let (Some(Row::Revision { path, blob, .. }), Some(chunk)) = (
+        let (Some(Row::Revision { path, blob, .. }), Some(block)) = (
             self.selected_row().cloned(),
-            self.changes.get(index).cloned(),
+            self.blocks.get(index).cloned(),
         ) else {
             return;
         };
@@ -270,30 +282,18 @@ impl History {
             return;
         };
         let now = self.current_text(host, &path);
-        let back = store::revert_chunk(&old, &now, &chunk);
-        match self.put_back(host, &path, &back) {
-            Ok(()) => host.notify(t(self.french, "reverted")),
-            Err(e) => host.error(e),
+        // The diff on show must still be the one of the file.
+        if store::blocks(&old, &now).get(index) != Some(&block) {
+            host.error(t(self.french, "changed_since"));
+        } else {
+            let back = store::revert_block(&old, &now, &block);
+            if let Err(e) = self.put_back(host, &path, &back) {
+                host.error(e);
+            }
         }
         let selected = self.selected;
         self.reload();
         self.select(host, selected);
-    }
-
-    fn compare(&self, host: &Host) {
-        let Some(Row::Revision { path, time, blob }) = self.selected_row() else {
-            return;
-        };
-        let Some(old) = self.store.text(blob) else {
-            host.error(t(self.french, "gone"));
-            return;
-        };
-        let new = self.current_text(host, path);
-        let left = format!("{} ({})", name_of(path), format_time(*time, self.french));
-        let right = format!("{} ({})", name_of(path), t(self.french, "now"));
-        if host.open_diff((left, old), (right, new)).is_err() {
-            host.error(t(self.french, "same"));
-        }
     }
 
     fn revert(&mut self, host: &Host) {
@@ -403,7 +403,6 @@ impl History {
         }
         body.push(
             row([
-                button(t(f, "compare"), "compare").enabled(is_revision),
                 button(t(f, "revert"), "revert")
                     .button_style(ButtonStyle::Danger)
                     .enabled(picked),
@@ -413,35 +412,16 @@ impl History {
             ])
             .spacing(8.0),
         );
-        let mut lower = vec![list_node];
-        for (i, chunk) in self.changes.iter().enumerate() {
-            let shown: Vec<String> = chunk
-                .lines
-                .iter()
-                .filter(|(kind, _)| *kind != store::LineKind::Same)
-                .take(12)
-                .map(|(kind, line)| {
-                    let mark = if *kind == store::LineKind::Old {
-                        '-'
-                    } else {
-                        '+'
-                    };
-                    format!("{mark} {line}")
-                })
-                .collect();
-            lower.push(separator());
-            lower.push(
-                row([
-                    text(format!("{} {}", t(f, "change"), chunk.new.start + 1))
-                        .style(TextStyle::Muted),
-                    button(t(f, "revert_change"), format!("chunk:{i}"))
-                        .button_style(ButtonStyle::Ghost),
-                ])
-                .spacing(8.0),
-            );
-            lower.push(text(shown.join("\n")).style(TextStyle::Mono));
-        }
-        body.push(scroll(column(lower).spacing(6.0)));
+        // The revisions on the left; on the right, what changed since the
+        // one picked: its arrows put a block back in the file.
+        let right = if !is_revision {
+            text(t(f, "pick_revision")).style(TextStyle::Muted)
+        } else if self.blocks.is_empty() {
+            text(t(f, "same")).style(TextStyle::Muted)
+        } else {
+            diff("diff", self.diff.clone()).on_rollback("rollback")
+        };
+        body.push(row([column([scroll(list_node)]).width(LIST_WIDTH), right]).spacing(12.0));
         column(body).spacing(8.0)
     }
 
@@ -667,13 +647,13 @@ impl Plugin for History {
                 return;
             }
             "put_label" => self.put_label(host),
-            "compare" => self.compare(host),
             "revert" => self.revert(host),
             "patch" => self.patch(host),
-            action => match action.strip_prefix("chunk:").and_then(|i| i.parse().ok()) {
+            "rollback" => match event.text().and_then(|i| i.parse().ok()) {
                 Some(i) => self.revert_change(host, i),
                 None => return,
             },
+            _ => return,
         }
         self.render(host);
     }
@@ -689,6 +669,9 @@ impl Plugin for History {
         self.record_disk(path);
         if self.scope.as_deref().is_some_and(|s| path.starts_with(s)) {
             self.reload();
+            // The diff on show follows the file.
+            let selected = self.selected;
+            self.select(host, selected);
             self.render(host);
         }
     }
@@ -828,5 +811,32 @@ mod tests {
         assert_eq!(size_label(2048), "2 GB");
         let old: Settings = serde_json::from_str(r#"{"days":30}"#).unwrap();
         assert_eq!((old.max_mb, old.excluded.as_str()), (512, ""));
+    }
+
+    #[test]
+    fn the_diff_since_a_revision_shows_and_its_arrows_put_a_block_back() {
+        let (mut h, dir) = history();
+        let host = Host::to_writer(std::io::sink());
+        let file = dir.path().join("a.txt");
+        h.record_text(&file, "a\nb\nc\n");
+        std::fs::write(&file, "a\nB\nc\nd\n").unwrap();
+        h.show(file.clone());
+        // Nothing picked: the place of the diff says what to do.
+        let page = serde_json::to_string(&h.view()).unwrap();
+        assert!(page.contains(t(false, "pick_revision")));
+        assert!(!page.contains("\"compare\""), "no Compare button any more");
+        h.select(&host, Some(0));
+        assert_eq!(h.blocks.len(), 2);
+        let page = serde_json::to_string(&h.view()).unwrap();
+        assert!(page.contains("\"type\":\"diff\"") && page.contains("\"rollback\":\"rollback\""));
+        assert!(h.diff.starts_with("diff --git a/a.txt b/a.txt"));
+        // The first arrow: the line changed comes back, the one added stays.
+        h.revert_change(&host, 0);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\nc\nd\n");
+        assert_eq!(h.blocks.len(), 1, "the diff follows");
+        // A diff no longer true of the file is not applied.
+        std::fs::write(&file, "x\n").unwrap();
+        h.revert_change(&host, 0);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x\n");
     }
 }
