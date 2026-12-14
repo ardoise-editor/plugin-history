@@ -1,6 +1,6 @@
 [package]
 name = "ardoise-history"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 rust-version = "1.90"
 publish = false
@@ -12,11 +12,11 @@ name = "history"
 path = "src/main.rs"
 
 [dependencies]
-ardoise-plugin = { git = "https://github.com/ardoise-editor/plugin-sdk", tag = "v0.21.0" }
+ardoise-plugin = { git = "https://github.com/ardoise-editor/plugin-sdk", tag = "v0.25.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-similar = "3.2.1"
+sha2 = "0.11"
+similar = "3.3.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
